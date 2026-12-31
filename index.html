@@ -94,7 +94,7 @@
 <body>
 
 <header>
-  <h1>Tlumočník <span>EN → CS</span> <small style="font-size:11px;color:var(--muted)">v6</small></h1>
+  <h1>Tlumočník <span>EN → CS</span> <small style="font-size:11px;color:var(--muted)">v7</small></h1>
   <div class="status"><div class="dot" id="dot"></div><span id="statusText">Připraveno</span></div>
   <div id="timer">00:00</div>
 </header>
@@ -184,7 +184,7 @@ const S = {
   reconnects:0,
   sent:0, recv:0,
   resampleRest:null,
-  cfgVariant:0,
+  ready:false, modelIdx:0,
 };
 
 const $ = id => document.getElementById(id);
@@ -283,7 +283,7 @@ async function startMic(){
     const pct=Math.min(100, Math.round(peak*180));
     meterFill.style.width=pct+"%";
     meterFill.className = pct>8 ? "good" : "";
-    if(!S.ws || S.ws.readyState!==1) return;
+    if(!S.ready || !S.ws || S.ws.readyState!==1) return;
     /* převzorkování na 16 kHz */
     const down = resampleTo16k(f32, srcRate);
     if(!down.length) return;
@@ -311,7 +311,7 @@ function resampleTo16k(f32, srcRate){
     out[i] = buf[i0]*(1-fr)+buf[i1]*fr;
   }
   const used=Math.floor(outLen*ratio);
-  S.resampleRest = buf.subarray(used);
+  S.resampleRest = buf.slice(used); // kopie — prohlížeč vstupní buffer přepisuje
   return out;
 }
 function stopMic(){
@@ -365,31 +365,53 @@ function playChunk(b64data){
 }
 
 /* ========== WebSocket na Gemini Live ========== */
+/* Zkouší se v tomto pořadí; když Google model nezná, přejde se na další. */
+const MODELS=["gemini-4-live-translate","gemini-3.5-live-translate-preview"];
+const MAX_RECONNECTS=20;
+
+/* Chyby, které se opakováním nespraví. Vrací text pro uživatele, nebo "" = zkusit znovu. */
+function fatalReason(reason){
+  if(/quota|resource.?exhausted|rate.?limit|billing|credits/i.test(reason))
+    return "Google odmítl požadavek kvůli limitu nebo platbám. Zkontroluj limity a fakturaci v Google AI Studiu.";
+  if(/api.?key|unauthenticated|permission|credential/i.test(reason))
+    return "Google nepřijal API klíč. Vytvoř nový na aistudio.google.com/apikey a vlož ho v nastavení (⚙).";
+  return "";
+}
+function modelMissing(reason){ return /model/i.test(reason) && /not.?found|not supported/i.test(reason); }
+
+/* Zastaví tlumočení a nechá příčinu viditelnou na obrazovce. */
+function fail(text){
+  stopAll();
+  setStatus("Chyba","err");
+  showErr(text);
+  $("settings").classList.remove("hidden");
+}
+
 function connect(){
   const key=$("apiKey").value.trim();
   const url="wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="+encodeURIComponent(key);
-  S.ws=new WebSocket(url);
-  S.ws.onopen=()=>{
-    /* Varianta 0: přepisy na úrovni setup, translationConfig v generationConfig (dle dokumentace).
-       Varianta 1 (záložní): vše na úrovni setup. Přepne se samo podle chybové hlášky. */
-    const setup={
-      model:"models/gemini-3.5-live-translate-preview",
-      generationConfig:{ responseModalities:["AUDIO"] },
+  const ws=new WebSocket(url);
+  S.ws=ws; S.ready=false;
+  setStatus("Připojuji se…");
+  ws.onopen=()=>{
+    ws.send(JSON.stringify({setup:{
+      model:"models/"+MODELS[S.modelIdx],
+      generationConfig:{
+        responseModalities:["AUDIO"],
+        translationConfig:{ targetLanguageCode:$("lang").value, echoTargetLanguage:false }
+      },
       inputAudioTranscription:{},
       outputAudioTranscription:{}
-    };
-    const tc={ targetLanguageCode:$("lang").value, echoTargetLanguage:false };
-    if(S.cfgVariant===1) setup.translationConfig=tc;
-    else setup.generationConfig.translationConfig=tc;
-    S.ws.send(JSON.stringify({setup:setup}));
-    setStatus("Tlumočí se","live");
-    S.reconnects=0;
+    }}));
   };
-  S.ws.onmessage=async ev=>{
+  ws.onmessage=async ev=>{
     let raw = ev.data;
     if(raw instanceof Blob) raw = await raw.text();
+    if(S.ws!==ws) return;
     let m; try{ m=JSON.parse(raw); }catch(e){ return; }
     S.recv++; updDiag();
+    /* teprve tímto Google potvrzuje, že klíč, model i nastavení přijal */
+    if(m.setupComplete){ S.ready=true; S.reconnects=0; showErr(""); setStatus("Tlumočí se","live"); }
     if(m.error){ showErr("Chyba serveru: "+(m.error.message||JSON.stringify(m.error))); }
     const c=m.serverContent;
     if(!c) return;
@@ -401,22 +423,25 @@ function connect(){
       }
     }
   };
-  S.ws.onerror=()=>{};
-  S.ws.onclose=ev=>{
-    if(S.wantRun){
-      S.reconnects++;
-      if(ev.reason && /translation_?config/i.test(ev.reason)){ S.cfgVariant = S.cfgVariant===0 ? 1 : 0; }
-      if(ev.code!==1000 || ev.reason){
-        showErr("Server zavřel spojení — kód "+ev.code+(ev.reason?(": "+ev.reason):"")+" (pokus "+S.reconnects+")");
-      }
-      if(S.reconnects<=20){
-        setStatus("Znovu se připojuji…","err");
-        setTimeout(()=>{ if(S.wantRun) connect(); }, Math.min(1000*S.reconnects, 5000));
-      }else{
-        showErr("Spojení opakovaně selhává. Zkontroluj internet a API klíč a spusť znovu.");
-        stopAll(false);
-      }
+  ws.onerror=()=>{};
+  ws.onclose=ev=>{
+    if(S.ws!==ws || !S.wantRun) return;
+    const wasReady=S.ready, reason=ev.reason||"";
+    S.ready=false;
+    const detail=" (kód "+ev.code+(reason?": "+reason:"")+")";
+    if(!wasReady && modelMissing(reason)){
+      if(S.modelIdx<MODELS.length-1){ S.modelIdx++; connect(); return; }
+      fail("Tvůj klíč nemá přístup k žádnému modelu pro živý překlad."+detail); return;
     }
+    const fatal=fatalReason(reason);
+    if(fatal){ fail(fatal+detail); return; }
+    /* 1007 před potvrzením = server odmítl obsah nastavení, opakování nepomůže */
+    if(!wasReady && ev.code===1007){ fail("Google odmítl nastavení překladu."+detail); return; }
+    S.reconnects++;
+    if(S.reconnects>MAX_RECONNECTS){ fail("Spojení opakovaně selhává. Zkontroluj internet a spusť znovu."+detail); return; }
+    if(!wasReady) showErr("Spojení se nepodařilo"+detail+", pokus "+S.reconnects);
+    setStatus("Znovu se připojuji…","err");
+    setTimeout(()=>{ if(S.wantRun && S.ws===ws) connect(); }, Math.min(1000*S.reconnects, 5000));
   };
 }
 
@@ -445,7 +470,7 @@ async function startAll(){
   ensureOut(); /* výstup se vytváří čerstvě při každém startu — vezme si aktuálně připojená sluchátka */
   await S.outCtx.resume();
   S.wantRun=true;
-  S.sent=0; S.recv=0; updDiag();
+  S.sent=0; S.recv=0; S.reconnects=0; S.modelIdx=0; updDiag();
   if(!S.startTime) S.startTime=Date.now();
   S.timerInt=setInterval(tick,500);
   keepAwake();
@@ -455,10 +480,10 @@ async function startAll(){
   btnMain.classList.add("live");
   btnMain.innerHTML="■ &nbsp;Zastavit";
 }
-function stopAll(clearWant=true){
-  if(clearWant) S.wantRun=false;
-  try{ S.ws && S.ws.close(); }catch(e){}
-  S.ws=null;
+function stopAll(){
+  S.wantRun=false; S.ready=false;
+  const ws=S.ws; S.ws=null;
+  try{ ws && ws.close(); }catch(e){}
   stopMic();
   clearInterval(S.timerInt);
   try{ S.wakeLock && S.wakeLock.release(); }catch(e){}
@@ -479,12 +504,15 @@ $("btnTest").onclick=async ()=>{
   if(!key){ res.textContent="Nejdřív vlož klíč do pole výše."; return; }
   res.textContent="Testuji klíč…";
   try{
-    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models?key="+encodeURIComponent(key));
+    const r=await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key="+encodeURIComponent(key));
     const j=await r.json();
     if(r.ok && j.models){
-      const hasLT = j.models.some(mm=>(mm.name||"").includes("live-translate"));
-      res.textContent="✅ Klíč je platný ("+j.models.length+" modelů). "+
-        (hasLT ? "Model live-translate je dostupný." : "⚠️ Model live-translate v seznamu chybí — právě to může být příčina odpojování.");
+      const names=j.models.map(mm=>(mm.name||"").replace("models/",""));
+      const found=MODELS.find(n=>names.includes(n));
+      const other=names.filter(n=>n.includes("live-translate"));
+      res.textContent = found
+        ? "✅ Klíč je platný a model "+found+" je dostupný. Limity a platby ověří až spuštění tlumočení."
+        : "⚠️ Klíč je platný, ale nevidí model, který aplikace používá."+(other.length?" Dostupné: "+other.join(", "):"");
     }else{
       res.textContent="❌ Klíč Google odmítl: "+((j.error&&j.error.message)||("HTTP "+r.status));
     }
